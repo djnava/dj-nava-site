@@ -524,6 +524,22 @@ form.fancy input:focus, form.fancy textarea:focus, form.fancy select:focus {
   outline: none; border-color: var(--neon-teal); box-shadow: 0 0 0 4px rgba(34,211,238,.15);
 }
 form.fancy textarea { min-height: 110px; resize: vertical; }
+form.fancy label .opt { text-transform: none; letter-spacing: .5px; color: var(--ink-mute); opacity: .8; }
+.locpick { position: relative; }
+.locpick-list {
+  position: absolute; left: 0; right: 0; top: calc(100% + 6px); z-index: 60;
+  margin: 0; padding: 6px; list-style: none; max-height: 260px; overflow-y: auto;
+  background: #12021f; border: 1px solid rgba(34,211,238,.35); border-radius: 12px;
+  box-shadow: 0 18px 40px rgba(0,0,0,.6), 0 0 24px rgba(34,211,238,.12);
+}
+.locpick-list li {
+  padding: 10px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; color: var(--ink);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.locpick-list li small { color: var(--ink-mute); font-size: 12px; }
+.locpick-list li.active, .locpick-list li:hover { background: rgba(34,211,238,.12); }
+.locpick-list li.note { cursor: default; color: var(--ink-mute); background: none; }
+form.fancy .locpick input.picked { border-color: rgba(34,211,238,.55); }
 form.fancy .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 @media (max-width: 540px) { form.fancy .row2 { grid-template-columns: 1fr; } }
 form.fancy button[type="submit"] {
@@ -1278,9 +1294,20 @@ src="https://www.facebook.com/tr?id=179566686193408&ev=PageView&noscript=1"
         </div>
         <div class="row2">
           <div class="field">
-            <label for="b-venue">Venue / location</label>
-            <input id="b-venue" name="venue" type="text" placeholder="City, venue, or 'TBD'" />
+            <label for="b-location">Location</label>
+            <div class="locpick" id="b-location-pick">
+              <input id="b-location" name="location" type="text" required autocomplete="off"
+                     placeholder="Start typing a city…" role="combobox" aria-autocomplete="list"
+                     aria-expanded="false" aria-controls="b-location-list" spellcheck="false" />
+              <ul class="locpick-list" id="b-location-list" role="listbox" hidden></ul>
+            </div>
           </div>
+          <div class="field">
+            <label for="b-venue">Venue <span class="opt">(optional)</span></label>
+            <input id="b-venue" name="venue" type="text" placeholder="Venue name, or leave blank" />
+          </div>
+        </div>
+        <div class="row2">
           <div class="field">
             <label for="b-budget">Budget</label>
             <select id="b-budget" name="budget" required>
@@ -1606,7 +1633,7 @@ function nudgePlay() {
 const PRETTY_LABELS = {
   name: 'Name', email: 'Email', phone: 'Phone',
   event_date: 'Event date', event_date_iso: 'Event date (ISO)', event_type: 'Event type',
-  venue: 'Venue / Location', budget: 'Budget', message: 'Message',
+  location: 'Location', venue: 'Venue', budget: 'Budget', message: 'Message',
   rating: 'Rating', event: 'Event / Occasion', review: 'Review'
 };
 
@@ -1677,6 +1704,103 @@ function handleFormSubmit(form) {
 }
 
 document.querySelectorAll('form.fancy').forEach(handleFormSubmit);
+
+/* ===== Location picker =========================================================== */
+/*  Location must be a real place chosen from the dropdown (cities/towns worldwide,
+ *  via the free Photon geocoder at photon.komoot.io, biased toward NYC). Typing
+ *  without picking leaves the field invalid, so the browser blocks the submit.
+ *  If the geocoder is unreachable, the field falls back to plain text so
+ *  inquiries are never blocked by an outage. */
+(function initLocationPicker() {
+  const input = document.getElementById('b-location');
+  const list  = document.getElementById('b-location-list');
+  if (!input || !list) return;
+  const MSG = 'Please pick your location from the list.';
+  let picked = '', items = [], active = -1, timer = null, ctrl = null, apiDown = false;
+
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  function validate() {
+    if (apiDown || !input.value || input.value === picked) input.setCustomValidity('');
+    else input.setCustomValidity(MSG);
+    input.classList.toggle('picked', !!picked && input.value === picked);
+  }
+  function open()  { list.hidden = false; input.setAttribute('aria-expanded', 'true'); }
+  function close() { list.hidden = true;  input.setAttribute('aria-expanded', 'false'); active = -1; }
+  function note(t) { list.innerHTML = '<li class="note">' + esc(t) + '</li>'; items = []; open(); }
+  function label(p) {
+    const name = p.name || p.city || '';
+    const parts = [name];
+    if (p.county && p.osm_value !== 'city' && p.county !== name && !p.state) parts.push(p.county);
+    if (p.state && p.state !== name) parts.push(p.state);
+    if (p.country && p.country !== name) parts.push(p.country);
+    return parts.filter(Boolean).join(', ');
+  }
+  function render() {
+    if (!items.length) { note('No matching places. Try a nearby city.'); return; }
+    list.innerHTML = items.map((it, i) =>
+      '<li role="option" id="loc-opt-' + i + '" data-i="' + i + '"' + (i === active ? ' class="active"' : '') + '>' +
+      esc(it.main) + (it.sub ? '<small>' + esc(it.sub) + '</small>' : '') + '</li>').join('');
+    open();
+  }
+  function choose(i) {
+    const it = items[i]; if (!it) return;
+    picked = it.full; input.value = it.full; close(); validate();
+  }
+  function search(q) {
+    if (ctrl) ctrl.abort();
+    ctrl = new AbortController();
+    const url = 'https://photon.komoot.io/api/?lang=en&limit=15&lat=40.75&lon=-73.99&location_bias_scale=0.3' +
+                '&layer=city&layer=district&layer=locality&q=' + encodeURIComponent(q);
+    fetch(url, { signal: ctrl.signal })
+      .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(data => {
+        const seen = new Set();
+        items = (data.features || []).filter(f => {
+          const k = (f.properties || {}).osm_key;
+          return k === 'place' || k === 'boundary';
+        }).map(f => {
+          const p = f.properties || {};
+          const full = label(p);
+          const name = p.name || p.city || '';
+          return { full, main: name, sub: full.slice(name.length).replace(/^,\s*/, '') };
+        }).filter(it => it.main && !seen.has(it.full) && seen.add(it.full)).slice(0, 8);
+        active = items.length ? 0 : -1;
+        render();
+      })
+      .catch(err => {
+        if (err && err.name === 'AbortError') return;
+        apiDown = true; close(); validate();
+        input.placeholder = 'City, state / country';
+      });
+  }
+
+  input.addEventListener('input', () => {
+    validate();
+    clearTimeout(timer);
+    const q = input.value.trim();
+    if (apiDown) return;
+    if (q.length < 2) { close(); return; }
+    note('Searching…');
+    timer = setTimeout(() => search(q), 250);
+  });
+  input.addEventListener('keydown', e => {
+    if (list.hidden || !items.length) return;
+    if (e.key === 'ArrowDown') { e.preventDefault(); active = (active + 1) % items.length; render(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); active = (active - 1 + items.length) % items.length; render(); }
+    else if (e.key === 'Enter') { e.preventDefault(); choose(active < 0 ? 0 : active); }
+    else if (e.key === 'Escape') { close(); }
+  });
+  list.addEventListener('mousedown', e => {
+    const li = e.target.closest('li[data-i]');
+    if (!li) return;
+    e.preventDefault();
+    choose(+li.dataset.i);
+  });
+  input.addEventListener('blur', () => setTimeout(close, 120));
+  input.addEventListener('invalid', () => { if (input.value && input.value !== picked && !apiDown) input.focus(); });
+  input.form && input.form.addEventListener('reset', () => { picked = ''; setTimeout(validate, 0); });
+  validate();
+})();
 
 /* ===== Service cards -> booking form ============================================ */
 /*  Each card in the Services grid is an <a href="#booking">, so the scroll works
